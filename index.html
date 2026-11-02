@@ -542,7 +542,6 @@ main {
 <!-- Firebase (compat SDK: la mateixa sintaxi collection().doc().onSnapshot() que fa servir aquesta app) -->
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 <script src="firebase-config.js"></script>
 
@@ -624,7 +623,62 @@ main {
   function openModal(id) { document.getElementById(id).classList.add("open"); }
   function closeModal(id) { document.getElementById(id).classList.remove("open"); }
   // A Firebase, imatge_id ÉS la URL pública de descàrrega (no cal resoldre-la).
-  function imgSrc(id) { return id; }
+  // Les imatges viuen a Firestore (recipe_images/<id>, data URL JPEG) perque el pla gratuit no inclou
+  // Cloud Storage. imatge_id = "fs:<id>"; es carreguen sota demanda i es guarden en memòria.
+  const imageCache = {};
+  // Píxel transparent: un <img> sense src (i alt buit) no té caixa i l'IntersectionObserver no el veuria mai.
+  const PIXEL = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+  function fsImageId(v) { return v && String(v).indexOf("fs:") === 0 ? String(v).slice(3) : null; }
+  function loadImageInto(img, imatgeId) {
+    if (!imatgeId) { img.hidden = true; img.src = PIXEL; return; }
+    const id = fsImageId(imatgeId);
+    if (!id) { img.src = imatgeId; img.hidden = false; return; }
+    if (imageCache[id]) { img.src = imageCache[id]; img.hidden = false; return; }
+    img.hidden = false;
+    img.src = PIXEL;
+    dbApi.collection("recipe_images").doc(id).get().then(function (snap) {
+      if (snap.exists && snap.data().data) { imageCache[id] = snap.data().data; img.src = imageCache[id]; }
+      else { img.hidden = true; }
+    }).catch(function (e) { console.error(e); });
+  }
+  let thumbObserver = null;
+  function observeThumb(img) {
+    if (!("IntersectionObserver" in window)) { loadImageInto(img, img.dataset.img); return; }
+    if (!thumbObserver) {
+      thumbObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (en.isIntersecting) { thumbObserver.unobserve(en.target); loadImageInto(en.target, en.target.dataset.img); }
+        });
+      }, { rootMargin: "400px" });
+    }
+    thumbObserver.observe(img);
+  }
+  // Redimensiona a <= 900 px i comprimeix a JPEG abans de desar-la (Firestore: màx. 1 MB per document).
+  function resizeToDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      const url = URL.createObjectURL(file);
+      const im = new Image();
+      im.onload = function () {
+        let edge = 900, q = 0.82, out = "";
+        for (let i = 0; i < 4; i++) {
+          const s = Math.min(1, edge / Math.max(im.naturalWidth, im.naturalHeight));
+          const c = document.createElement("canvas");
+          c.width = Math.max(1, Math.round(im.naturalWidth * s));
+          c.height = Math.max(1, Math.round(im.naturalHeight * s));
+          const ctx = c.getContext("2d");
+          ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+          ctx.drawImage(im, 0, 0, c.width, c.height);
+          out = c.toDataURL("image/jpeg", q);
+          if (out.length < 700000) break;
+          edge = Math.round(edge * 0.75); q = Math.max(0.55, q - 0.1);
+        }
+        URL.revokeObjectURL(url);
+        resolve(out);
+      };
+      im.onerror = function () { URL.revokeObjectURL(url); reject(new Error("No es pot llegir la imatge")); };
+      im.src = url;
+    });
+  }
 
   // Firestore NO fa merge profund d'objectes niats a .update(): si li
   // passes { days: { "2026-10-02": { notes: "x" } } }, substitueix TOT el
@@ -713,6 +767,7 @@ main {
     window.scrollTo(0, Math.max(0, y));
   }
   let editingRecipeId = null;
+  let workingRecipeId = null;
   let originalImageId = null;
   let currentImageId = null;
   let imatgePujantPromise = null;
@@ -841,7 +896,7 @@ main {
   function openViewRecipeModal(recipe, slotPersones) {
     document.getElementById("veure-recepta-titol").textContent = recipe.titol || "Recepta";
     const img = document.getElementById("veure-recepta-imatge");
-    if (recipe.imatge_id) { img.src = imgSrc(recipe.imatge_id); img.hidden = false; } else { img.hidden = true; img.src = ""; }
+    loadImageInto(img, recipe.imatge_id);
     const base = recipe.persones || 2;
     const persones = slotPersones || base;
     const factor = persones / base;
@@ -945,15 +1000,8 @@ main {
   function updateImatgePreview() {
     const img = document.getElementById("imatge-preview");
     const btnTreu = document.getElementById("btn-treu-imatge");
-    if (currentImageId) {
-      img.src = imgSrc(currentImageId);
-      img.hidden = false;
-      btnTreu.hidden = false;
-    } else {
-      img.hidden = true;
-      img.src = "";
-      btnTreu.hidden = true;
-    }
+    loadImageInto(img, currentImageId);
+    btnTreu.hidden = !currentImageId;
   }
 
   function netejaFormRecepta() {
@@ -974,6 +1022,8 @@ main {
 
   function openRecipeModal(recipe) {
     editingRecipeId = recipe ? recipe.id : null;
+    // Una recepta nova ja té id abans de desar-la, perquè la imatge es desa a recipe_images/<id>.
+    workingRecipeId = recipe ? recipe.id : dbApi.collection("recipes").doc().id;
     netejaFormRecepta();
     document.getElementById("modal-recepta-titol").textContent = recipe ? "Edita la recepta" : "Nova recepta";
     if (recipe) {
@@ -1005,7 +1055,7 @@ main {
     }
     status.textContent = "Pujant la imatge…";
     status.className = "hint";
-    imatgePujantPromise = assetsApi.upload(file).then(function (result) {
+    imatgePujantPromise = assetsApi.upload(file, workingRecipeId).then(function (result) {
       currentImageId = result.id;
       updateImatgePreview();
       status.textContent = "Imatge pujada.";
@@ -1049,8 +1099,8 @@ main {
       if (editingRecipeId) {
         await dbApi.collection("recipes").doc(editingRecipeId).update(payload);
       } else {
-        const ref = await dbApi.collection("recipes").add(payload);
-        newId = ref.id;
+        await dbApi.collection("recipes").doc(workingRecipeId).set(payload);
+        newId = workingRecipeId;
       }
       if (assetsApi && originalImageId && originalImageId !== currentImageId) {
         assetsApi.delete(originalImageId).catch(function () {});
@@ -1090,7 +1140,7 @@ main {
       card.className = "recepta-card" + (pendent ? " pendent" : "");
       card.innerHTML =
         (pendent ? '<span class="badge-pendent">⚠ Pendent d\'omplir</span><br>' : "") +
-        (r.imatge_id ? '<img class="thumb" src="' + imgSrc(r.imatge_id) + '" alt="">' : "") +
+        (r.imatge_id ? '<img class="thumb" src="' + PIXEL + '" data-img="' + escapeHtml(r.imatge_id) + '" alt="">' : "") +
         "<h3>" + escapeHtml(r.titol) + "</h3>" +
         '<div class="meta mono">👤 ' + (r.persones || 2) + " persones" + (r.temps ? " · " + escapeHtml(r.temps) : "") + "</div>" +
         (r.link ? '<a href="' + escapeHtml(r.link) + '" target="_blank" rel="noopener">Veure a Instagram ↗</a>' : "") +
@@ -1118,6 +1168,11 @@ main {
         } catch (e) { showToast("Error eliminant la recepta: " + e.message, true); }
       });
       cont.appendChild(card);
+      const thumbEl = card.querySelector("img.thumb");
+      if (thumbEl) {
+        const cachedId = fsImageId(r.imatge_id);
+        if (cachedId && imageCache[cachedId]) loadImageInto(thumbEl, r.imatge_id); else observeThumb(thumbEl);
+      }
     });
   }
 
@@ -1334,35 +1389,20 @@ main {
     }
   }
 
-  // ---------- assets (Firebase Storage) ----------
-  function guessImageType(file) {
-    // Alguns selectors de fitxers mòbils (Android via content://, etc.) no
-    // informen file.type correctament; sense un contentType vàlid, la regla
-    // de Storage ("image/.*") rebutja la pujada en silenci. Deduïm el tipus
-    // pel nom si cal, i si no, assumim jpeg (el format més habitual).
-    if (file.type && file.type.indexOf("image/") === 0) return file.type;
-    const name = (file.name || "").toLowerCase();
-    if (name.endsWith(".png")) return "image/png";
-    if (name.endsWith(".webp")) return "image/webp";
-    if (name.endsWith(".gif")) return "image/gif";
-    if (name.endsWith(".heic") || name.endsWith(".heif")) return "image/heic";
-    return "image/jpeg";
-  }
-  function makeAssetsApi(storage) {
+  // ---------- imatges (Firestore: recipe_images/<id>) ----------
+  function makeAssetsApi(db) {
     return {
-      upload: function (file) {
-        const contentType = guessImageType(file);
-        const ext = contentType.split("/")[1] || "jpg";
-        const path = "recipe-images/" + Date.now() + "-" + Math.random().toString(36).slice(2) + "." + ext;
-        const ref = storage.ref(path);
-        return ref.put(file, { contentType: contentType }).then(function (snapshot) {
-          return snapshot.ref.getDownloadURL();
-        }).then(function (url) {
-          return { id: url };
+      upload: function (file, recipeId) {
+        return resizeToDataUrl(file).then(function (dataUrl) {
+          return db.collection("recipe_images").doc(recipeId).set({ data: dataUrl, bytes: dataUrl.length, updated_at: new Date().toISOString() })
+            .then(function () { imageCache[recipeId] = dataUrl; return { id: "fs:" + recipeId }; });
         });
       },
-      delete: function (url) {
-        try { return storage.refFromURL(url).delete(); } catch (e) { return Promise.resolve(); }
+      delete: function (id) {
+        const rid = fsImageId(id);
+        if (!rid) return Promise.resolve();
+        delete imageCache[rid];
+        return db.collection("recipe_images").doc(rid).delete();
       }
     };
   }
@@ -1375,7 +1415,7 @@ main {
     }
     firebase.initializeApp(window.MENU_SETMANAL_FIREBASE_CONFIG);
     dbApi = firebase.firestore();
-    assetsApi = makeAssetsApi(firebase.storage());
+    assetsApi = makeAssetsApi(dbApi);
 
     menuRef = dbApi.doc("menu/current");
     shoppingRef = dbApi.doc("shopping/current");
