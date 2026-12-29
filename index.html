@@ -1419,11 +1419,16 @@ main {
     const rebut = [params.get("url"), params.get("text"), params.get("title")].filter(Boolean).join(" ");
     if (!rebut) return;
     history.replaceState(null, "", location.pathname);
+    // Instagram pot compartir un enllaç curt (/share/...), amb un codi que no és el de la
+    // publicació: es desa tal qual i l'script que llegeix la cua el resol.
+    const curt = rebut.match(/instagram\.com\/share\/(?:(?:p|reel)\/)?([\w-]+)/i);
     const m = rebut.match(/instagram\.com\/(?:[\w.]+\/)?(p|reel|reels|tv)\/([\w-]+)/i);
-    if (!m) { showToast("Això no és un enllaç d'una publicació d'Instagram", true); return; }
-    const tipus = m[1].toLowerCase() === "p" ? "p" : "reel";
-    const pendents = llegeixPendents().filter(function (x) { return x.codi !== m[2]; });
-    pendents.push({ codi: m[2], link: "https://www.instagram.com/" + tipus + "/" + m[2] + "/" });
+    if (!curt && !m) { showToast("Això no és un enllaç d'una publicació d'Instagram", true); return; }
+    const nou = curt
+      ? { codi: "share-" + curt[1], link: "https://www." + curt[0] + "/" }
+      : { codi: m[2], link: "https://www.instagram.com/" + (m[1].toLowerCase() === "p" ? "p" : "reel") + "/" + m[2] + "/" };
+    const pendents = llegeixPendents().filter(function (x) { return x.codi !== nou.codi; });
+    pendents.push(nou);
     localStorage.setItem(SHARE_KEY, JSON.stringify(pendents));
   })();
   function enviaPendents() {
