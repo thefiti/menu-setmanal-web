@@ -1407,6 +1407,36 @@ main {
     };
   }
 
+  // ---------- compartir des d'Instagram ----------
+  // Android obre la web amb ?title=&text=&url= (share_target del manifest). L'enllaç es guarda
+  // primer al navegador, per no perdre'l si cal iniciar sessió, i després a la cua "inbox".
+  const SHARE_KEY = "menu-enllacos-pendents";
+  function llegeixPendents() {
+    try { return JSON.parse(localStorage.getItem(SHARE_KEY)) || []; } catch (e) { return []; }
+  }
+  (function capturaEnllac() {
+    const params = new URLSearchParams(location.search);
+    const rebut = [params.get("url"), params.get("text"), params.get("title")].filter(Boolean).join(" ");
+    if (!rebut) return;
+    history.replaceState(null, "", location.pathname);
+    const m = rebut.match(/instagram\.com\/(?:[\w.]+\/)?(p|reel|reels|tv)\/([\w-]+)/i);
+    if (!m) { showToast("Això no és un enllaç d'una publicació d'Instagram", true); return; }
+    const tipus = m[1].toLowerCase() === "p" ? "p" : "reel";
+    const pendents = llegeixPendents().filter(function (x) { return x.codi !== m[2]; });
+    pendents.push({ codi: m[2], link: "https://www.instagram.com/" + tipus + "/" + m[2] + "/" });
+    localStorage.setItem(SHARE_KEY, JSON.stringify(pendents));
+  })();
+  function enviaPendents() {
+    llegeixPendents().forEach(function (p) {
+      dbApi.collection("inbox").doc(p.codi).set({ link: p.link, estat: "pendent", created_at: new Date().toISOString() })
+        .then(function () {
+          localStorage.setItem(SHARE_KEY, JSON.stringify(llegeixPendents().filter(function (x) { return x.codi !== p.codi; })));
+          showToast("Enllaç desat. La recepta apareixerà aviat.");
+        })
+        .catch(function (e) { console.error(e); showToast("No s'ha pogut desar l'enllaç: " + e.message, true); });
+    });
+  }
+
   // ---------- boot ----------
   (function boot() {
     if (!window.MENU_SETMANAL_FIREBASE_CONFIG) {
@@ -1486,8 +1516,9 @@ main {
     function startApp() {
     if (started) return;
     started = true;
+    enviaPendents();
 
-    listen(dbApi.collection("recipes"), function (snap) {
+    listen(dbApi.collection("recipes"),function (snap) {
       recipes = snap.docs.map(function (d) { return Object.assign({ id: d.id }, d.data()); });
       renderMenu();
       renderReceptari();
